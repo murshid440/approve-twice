@@ -1,0 +1,34 @@
+Captured 2026-12-29 from a clean virtualenv: pip install . (siganta 0.2.0,
+Python 3.12), then the commands below. The idempotency_key values are
+run-specific: each is derived from the random approval id created for that
+run, so yours will differ. Everything else should match exactly.
+
+$ siganta demo --naive
+{'mode': 'naive', 'refunds': 2, 'message': 'Illustrative simulation: bare-boolean approval, double-click executed the refund twice.'}
+[exit 0]
+
+$ siganta demo
+{'mode': 'protected', 'refunds': 1, 'decisions': ['decided', 'already_decided'], 'first': 'executed', 'replay': 'already_claimed', 'changed_payload': 'PayloadMismatch', 'idempotency_key': 'siganta:NA2QpXzx1n0pp1dZEQiq5Glf9r5XGuSg'}
+[exit 0]
+
+$ python examples/refund_demo.py
+== naive (no gate) ==
+{
+  "message": "Illustrative simulation: bare-boolean approval, double-click executed the refund twice.",
+  "mode": "naive",
+  "refunds": 2
+}
+== protected (Siganta) ==
+{
+  "changed_payload": "PayloadMismatch",
+  "decisions": [
+    "decided",
+    "already_decided"
+  ],
+  "first": "executed",
+  "idempotency_key": "siganta:Q0WRIJZl1c8X037HZTksXfN9P4WHduxO",
+  "mode": "protected",
+  "refunds": 1,
+  "replay": "already_claimed"
+}
+[exit 0]
