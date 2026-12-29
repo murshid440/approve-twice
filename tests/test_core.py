@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from approve_twice import (ApprovalGate, BindingMismatch, InMemoryStore,
+from approve_twice import (ApprovalError, ApprovalGate, BindingMismatch, InMemoryStore,
                            NoEffectError, PayloadMismatch, SqliteStore, Status,
                            payload_digest)
 from approve_twice.cli import demo
@@ -41,6 +41,15 @@ class DigestTests(unittest.TestCase):
         self.assertNotEqual(payload_digest(1), payload_digest({"$int": "1"}))
         self.assertNotEqual(payload_digest(b"\x01"), payload_digest({"$bytes": "01"}))
         self.assertNotEqual(payload_digest((1, 2)), payload_digest([1, 2]))
+    def test_decimal_precision_no_collision(self):
+        self.assertNotEqual(
+            payload_digest({"x": Decimal("123456789012345678901234567890")}),
+            payload_digest({"x": Decimal("123456789012345678901234567891")}))
+        self.assertEqual(payload_digest({"x": Decimal("-0")}),
+                         payload_digest({"x": Decimal("0")}))
+        with self.assertRaises(TypeError):
+            payload_digest({"x": Decimal("NaN")})
+
     def test_float_rejected(self):
         with self.assertRaises(TypeError):
             payload_digest({"x": 1.5})
@@ -101,7 +110,7 @@ class GateTests(unittest.TestCase):
         def boom(key):
             raise RuntimeError("network lost after send")
         self.assertEqual(execute(gate, rec, boom).kind, "unknown")
-        self.assertEqual(execute(gate, rec).kind, "already_claimed")
+        self.assertEqual(execute(gate, rec).kind, "unknown")
         self.assertEqual(gate.reconcile(rec.approval_id, executed=True, actor="ops").status, Status.EXECUTED)
 
     def test_no_effect_marks_failed(self):
@@ -147,6 +156,53 @@ class GateTests(unittest.TestCase):
     def test_demo(self):
         self.assertEqual(demo()["refunds"], 1)
         self.assertEqual(demo(naive=True)["refunds"], 2)
+
+    def test_claimed_crash_recovery_audited(self):
+        now = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "a.db"
+            gate, rec = make_gate(SqliteStore(path), clock=lambda: now[0])
+            gate.decide(rec.approval_id, approve=True, actor="alice")
+            claim = gate.claim(rec.approval_id, payload=PAYLOAD, thread_id="th1",
+                               interrupt_id="i1", tenant_id="t1")
+            self.assertEqual(claim.kind, "claimed")
+            # Process "crashes" here: no execute, no outcome recorded.
+            gate2 = ApprovalGate(SqliteStore(path), clock=lambda: now[0])
+            with self.assertRaises(ApprovalError):  # too fresh: may be live
+                gate2.recover_interrupted(rec.approval_id, executed=True,
+                                          actor="ops", reason="checked provider")
+            now[0] += timedelta(hours=1)
+            with self.assertRaises(ValueError):  # reason required for audit
+                gate2.recover_interrupted(rec.approval_id, executed=True,
+                                          actor="ops", reason=" ")
+            recovered = gate2.recover_interrupted(
+                rec.approval_id, executed=True, actor="ops",
+                reason="provider shows refund with idempotency key")
+            self.assertEqual(recovered.status, Status.EXECUTED)
+            self.assertIn("recovered:ops:", recovered.outcome)
+            self.assertEqual(execute(gate2, rec).kind, "already_claimed")
+
+    def test_tool_version_change_not_reused(self):
+        gate, rec = make_gate()
+        with self.assertRaises(ApprovalError):
+            gate.propose(tenant_id="t1", thread_id="th1", interrupt_id="i1",
+                         tool="refund", payload=PAYLOAD, requester="agent",
+                         tool_version="2")
+        gate.decide(rec.approval_id, approve=True, actor="alice")
+        with self.assertRaises(BindingMismatch):
+            gate.execute_once(rec.approval_id, payload=PAYLOAD, thread_id="th1",
+                              interrupt_id="i1", tenant_id="t1",
+                              fn=lambda k: "ok", tool_version="2")
+
+    def test_expired_pending_repropose_creates_fresh(self):
+        now = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+        gate, rec = make_gate(clock=lambda: now[0])
+        now[0] += timedelta(hours=1)  # past default 15-minute TTL
+        fresh = gate.propose(tenant_id="t1", thread_id="th1", interrupt_id="i1",
+                             tool="refund", payload=PAYLOAD, requester="agent")
+        self.assertNotEqual(fresh.approval_id, rec.approval_id)
+        self.assertEqual(fresh.status, Status.PENDING)
+        self.assertEqual(gate.inspect(rec.approval_id).status, Status.EXPIRED)
 
 
 class DoctorTests(unittest.TestCase):

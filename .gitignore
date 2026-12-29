@@ -4,3 +4,8 @@ dist/
 build/
 .venv/
 *.db
+
+.env
+*.db-wal
+*.db-shm
+*.db-journal

@@ -7,6 +7,7 @@ package.  Unknown outcomes are never retried automatically.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import secrets
@@ -20,7 +21,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Protocol, TypeVar
 
-DIGEST_VERSION = 2
+DIGEST_VERSION = 3
 T = TypeVar("T")
 
 
@@ -115,7 +116,9 @@ class ExecutionResult:
     value: Any = None
 
 
-def _canonical(value: Any) -> Any:
+def _canonical(value: Any, _depth: int = 0) -> Any:
+    if _depth > 100:
+        raise TypeError("payload nested too deeply")
     """Unambiguous type-tagged encoding; no value can impersonate another."""
     if value is None:
         return ["null"]
@@ -126,7 +129,19 @@ def _canonical(value: Any) -> Any:
     if isinstance(value, float):
         raise TypeError("float payloads are ambiguous; use Decimal or a string")
     if isinstance(value, Decimal):
-        return ["decimal", format(value.normalize(), "f")]
+        if not value.is_finite():
+            raise TypeError("non-finite Decimal payloads are not allowed")
+        # Canonicalise from the tuple form: normalize() rounds to the
+        # 28-digit context precision and can collide distinct amounts.
+        sign, digits, exponent = value.as_tuple()
+        digits = list(digits)
+        while digits and digits[-1] == 0:
+            digits.pop()
+            exponent += 1
+        if not digits:
+            return ["decimal", "0"]
+        return ["decimal", ("-" if sign else "") + "".join(map(str, digits))
+                + f"e{exponent}"]
     if isinstance(value, str):
         return ["str", unicodedata.normalize("NFC", value)]
     if isinstance(value, bytes):
@@ -136,9 +151,9 @@ def _canonical(value: Any) -> Any:
             raise TypeError("datetime payloads must be timezone-aware")
         return ["datetime", value.astimezone(timezone.utc).isoformat()]
     if isinstance(value, tuple):
-        return ["tuple", [_canonical(v) for v in value]]
+        return ["tuple", [_canonical(v, _depth + 1) for v in value]]
     if isinstance(value, list):
-        return ["list", [_canonical(v) for v in value]]
+        return ["list", [_canonical(v, _depth + 1) for v in value]]
     if isinstance(value, dict):
         entries = []
         seen = set()
@@ -149,7 +164,7 @@ def _canonical(value: Any) -> Any:
             if norm in seen:
                 raise TypeError(f"duplicate payload key after normalisation: {norm!r}")
             seen.add(norm)
-            entries.append([norm, _canonical(item)])
+            entries.append([norm, _canonical(item, _depth + 1)])
         return ["dict", sorted(entries)]
     raise TypeError(f"unsupported payload type: {type(value).__name__}")
 
@@ -241,7 +256,7 @@ class SqliteStore:
         self.path = Path(path)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self._connect() as db:
+            with contextlib.closing(self._connect()) as db:
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute(
                     """CREATE TABLE IF NOT EXISTS approvals (
@@ -268,6 +283,7 @@ class SqliteStore:
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA busy_timeout=10000")
+        db.execute("PRAGMA synchronous=FULL")
         db.execute("PRAGMA foreign_keys=ON")
         return db
 
@@ -281,7 +297,7 @@ class SqliteStore:
         values = [getattr(record, c) for c in _COLUMNS]
         values[_COLUMNS.index("status")] = record.status.value
         try:
-            with self._connect() as db:
+            with contextlib.closing(self._connect()) as db:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute(
                     f"INSERT INTO approvals ({','.join(_COLUMNS)}) "
@@ -294,7 +310,7 @@ class SqliteStore:
 
     def get(self, approval_id: str) -> ApprovalRecord | None:
         try:
-            with self._connect() as db:
+            with contextlib.closing(self._connect()) as db:
                 row = db.execute(
                     "SELECT * FROM approvals WHERE approval_id=?", (approval_id,)
                 ).fetchone()
@@ -304,7 +320,7 @@ class SqliteStore:
 
     def find_by_binding(self, tenant_id, thread_id, interrupt_id):
         try:
-            with self._connect() as db:
+            with contextlib.closing(self._connect()) as db:
                 rows = db.execute(
                     "SELECT * FROM approvals WHERE tenant_id=? AND thread_id=? "
                     "AND interrupt_id=?", (tenant_id, thread_id, interrupt_id)).fetchall()
@@ -325,7 +341,7 @@ class SqliteStore:
             expiry_clause = " AND expires_at > ?"
             params.append(not_expired_before)
         try:
-            with self._connect() as db:
+            with contextlib.closing(self._connect()) as db:
                 db.execute("BEGIN IMMEDIATE")
                 cur = db.execute(
                     f"UPDATE approvals SET {','.join(assignments)} "
@@ -362,13 +378,16 @@ class ApprovalGate:
             raise ValueError("ttl must be positive")
         digest = payload_digest(payload)
         for existing in self.store.find_by_binding(tenant_id, thread_id, interrupt_id):
+            existing = self._expire_if_needed(existing)
             if existing.status in (Status.PENDING, Status.APPROVED, Status.CLAIMED,
                                    Status.EXECUTED, Status.UNKNOWN):
-                if existing.payload_digest == digest and existing.tool == tool:
+                if existing.payload_digest == digest and existing.tool == tool \
+                        and existing.tool_version == tool_version \
+                        and existing.requester == requester:
                     return existing
                 raise ApprovalError(
                     "an active approval already exists for this interrupt with "
-                    "different payload/tool; supersede it explicitly first")
+                    "different payload/tool/tool_version; supersede it explicitly first")
         now = self.clock()
         record = ApprovalRecord(
             approval_id=secrets.token_urlsafe(24), tenant_id=tenant_id,
@@ -380,11 +399,17 @@ class ApprovalGate:
             self.store.insert(record)
         except DuplicateBinding:
             for existing in self.store.find_by_binding(tenant_id, thread_id, interrupt_id):
-                if existing.payload_digest == digest and existing.tool == tool:
+                existing = self._expire_if_needed(existing)
+                if existing.payload_digest == digest and existing.tool == tool \
+                        and existing.tool_version == tool_version \
+                        and existing.requester == requester and \
+                        existing.status in (Status.PENDING, Status.APPROVED,
+                                            Status.CLAIMED, Status.EXECUTED,
+                                            Status.UNKNOWN):
                     return existing
             raise ApprovalError(
                 "an active approval already exists for this interrupt with "
-                "different payload/tool; supersede it explicitly first")
+                "different payload/tool/tool_version; supersede it explicitly first")
         return record
 
     def _get(self, approval_id: str) -> ApprovalRecord:
@@ -406,7 +431,8 @@ class ApprovalGate:
         if not actor.strip():
             raise ValueError("actor is required; authenticate it in the host app")
         record = self._expire_if_needed(self._get(approval_id))
-        if verify_payload and payload_digest(payload) != record.payload_digest:
+        if (verify_payload or payload is not None) and \
+                payload_digest(payload) != record.payload_digest:
             raise PayloadMismatch("payload does not match the proposed action")
         if record.status is Status.EXPIRED:
             return DecisionResult("expired", record)
@@ -424,33 +450,51 @@ class ApprovalGate:
         return DecisionResult(kind, current)
 
     def claim(self, approval_id: str, *, payload: Any, thread_id: str,
-              interrupt_id: str, tenant_id: str) -> ClaimResult:
+              interrupt_id: str, tenant_id: str,
+              tool_version: str | None = None) -> ClaimResult:
         record = self._expire_if_needed(self._get(approval_id))
         if (record.thread_id, record.interrupt_id, record.tenant_id) != \
                 (thread_id, interrupt_id, tenant_id):
             raise BindingMismatch("approval is bound to a different thread/interrupt/tenant")
         if payload_digest(payload) != record.payload_digest:
             raise PayloadMismatch("payload changed after approval")
+        if tool_version is not None and tool_version != record.tool_version:
+            raise BindingMismatch(
+                "approval was granted for a different tool version; "
+                "propose and approve again for the new version")
         if record.status is Status.EXPIRED:
             return ClaimResult("expired", record)
         if record.status is Status.REJECTED:
             return ClaimResult("rejected", record)
         if record.status is Status.PENDING:
             return ClaimResult("not_approved", record)
+        if record.status in (Status.CLAIMED, Status.EXECUTED, Status.UNKNOWN,
+                             Status.FAILED, Status.SUPERSEDED):
+            kind = {Status.CLAIMED: "already_claimed",
+                    Status.EXECUTED: "already_claimed",
+                    Status.UNKNOWN: "unknown",
+                    Status.FAILED: "failed",
+                    Status.SUPERSEDED: "superseded"}[record.status]
+            return ClaimResult(kind, record)
         updated = self.store.transition(
             approval_id, (Status.APPROVED,), Status.CLAIMED,
             not_expired_before=_iso(self.clock()),
             claimed_at=_iso(self.clock()))
         if updated:
             return ClaimResult("claimed", updated)
-        return ClaimResult("already_claimed", self._get(approval_id))
+        current = self._get(approval_id)
+        return ClaimResult(
+            "expired" if current.status is Status.EXPIRED else "already_claimed",
+            current)
 
     def execute_once(self, approval_id: str, *, payload: Any, thread_id: str,
                      interrupt_id: str, tenant_id: str,
-                     fn: Callable[[str], T]) -> ExecutionResult:
+                     fn: Callable[[str], T],
+                     tool_version: str | None = None) -> ExecutionResult:
         """Claim, then call fn(idempotency_key). Unknown is never retried."""
         claim = self.claim(approval_id, payload=payload, thread_id=thread_id,
-                           interrupt_id=interrupt_id, tenant_id=tenant_id)
+                           interrupt_id=interrupt_id, tenant_id=tenant_id,
+                           tool_version=tool_version)
         if claim.kind != "claimed":
             return ExecutionResult(claim.kind, claim.record)
         try:
@@ -467,17 +511,65 @@ class ApprovalGate:
             return ExecutionResult("unknown", updated or self._get(approval_id))
         updated = self.store.transition(
             approval_id, (Status.CLAIMED,), Status.EXECUTED, outcome="ok")
-        return ExecutionResult("executed", updated or self._get(approval_id), value)
+        if updated is None:
+            # Recovered/reconciled concurrently while fn ran. The side effect
+            # did happen, but the record no longer says so; surface that
+            # honestly instead of claiming a clean execution.
+            return ExecutionResult("unknown", self._get(approval_id), value)
+        return ExecutionResult("executed", updated, value)
 
-    def reconcile(self, approval_id: str, *, executed: bool, actor: str) -> ApprovalRecord:
+    def reconcile(self, approval_id: str, *, executed: bool, actor: str,
+                  reason: str = "") -> ApprovalRecord:
+        """Resolve an UNKNOWN record after checking downstream manually."""
         if not actor.strip():
             raise ValueError("actor is required")
         target = Status.EXECUTED if executed else Status.FAILED
+        audit = f"reconciled:{actor}" + (f":{reason.strip()}" if reason.strip() else "")
         updated = self.store.transition(
-            approval_id, (Status.UNKNOWN,), target,
-            outcome=f"reconciled:{actor}")
+            approval_id, (Status.UNKNOWN,), target, outcome=audit[:500])
         if updated is None:
-            raise ApprovalError("only unknown approvals can be reconciled")
+            raise ApprovalError(
+                "only unknown approvals can be reconciled; for a claimed "
+                "approval interrupted by a crash use recover_interrupted()")
+        return updated
+
+    def recover_interrupted(self, approval_id: str, *, executed: bool,
+                            actor: str, reason: str,
+                            stale_after: timedelta = timedelta(minutes=15)
+                            ) -> ApprovalRecord:
+        """Audited recovery for a CLAIMED approval whose process crashed.
+
+        A claim may belong to a live execution, so recovery requires the
+        claim to be at least ``stale_after`` old, plus an actor and a reason
+        (recorded in the outcome audit field). Check the downstream system
+        with the idempotency key first; this never re-executes anything.
+        """
+        if not actor.strip():
+            raise ValueError("actor is required")
+        if not reason.strip():
+            raise ValueError("reason is required for audited recovery")
+        if stale_after < timedelta(0):
+            raise ValueError("stale_after must not be negative")
+        record = self._get(approval_id)
+        if record.status is not Status.CLAIMED:
+            raise ApprovalError("only claimed approvals can be recovered this way")
+        claimed_at = (datetime.fromisoformat(record.claimed_at)
+                      if record.claimed_at else None)
+        if claimed_at is None:
+            raise ApprovalError(
+                "claim has no claimed_at timestamp (legacy or manually "
+                "written row); inspect and repair the record manually")
+        if self.clock() - claimed_at < stale_after:
+            raise ApprovalError(
+                "claim is not stale yet; it may belong to a live execution. "
+                "Wait, or pass a smaller stale_after if you have verified "
+                "the claiming process is dead")
+        target = Status.EXECUTED if executed else Status.FAILED
+        updated = self.store.transition(
+            approval_id, (Status.CLAIMED,), target,
+            outcome=f"recovered:{actor}:{reason.strip()}"[:500])
+        if updated is None:
+            raise ApprovalError("approval changed state during recovery")
         return updated
 
     def supersede(self, approval_id: str) -> ApprovalRecord:
