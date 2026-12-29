@@ -24,6 +24,8 @@ def demo(naive:bool=False)->dict:
         except Exception as exc: changed_result=type(exc).__name__
         return {"mode":"protected","refunds":len(calls),"decisions":decisions,"first":first.kind,"replay":replay.kind,"changed_payload":changed_result,"idempotency_key":first.record.idempotency_key}
 def main(argv=None)->int:
+    try: sys.stdout.reconfigure(encoding="utf-8",errors="replace")
+    except Exception: pass
     p=argparse.ArgumentParser(prog="approve-twice",description="Click Approve twice. Execute once.")
     sub=p.add_subparsers(dest="cmd",required=True)
     d=sub.add_parser("demo"); d.add_argument("--naive",action="store_true"); d.add_argument("--json",action="store_true")
@@ -37,7 +39,7 @@ def main(argv=None)->int:
         if args.cmd=="doctor":
             result=inspect_file(args.file); _print(result,args.json); return 1 if result["findings"] else 0
         if args.cmd=="diff":
-            result=diff_graph_specs(json.loads(Path(args.old).read_text()),json.loads(Path(args.new).read_text())); _print(result,args.json); return 1 if result["warnings"] else 0
+            result=diff_graph_specs(json.loads(Path(args.old).read_text(encoding="utf-8")),json.loads(Path(args.new).read_text(encoding="utf-8"))); _print(result,args.json); return 1 if result["warnings"] else 0
         gate=ApprovalGate(SqliteStore(args.db)); rec=gate.inspect(args.approval_id)
         data=asdict(rec); data["status"]=rec.status.value; _print(data,args.json); return 0
     except Exception as exc:

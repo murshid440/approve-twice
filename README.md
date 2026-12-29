@@ -48,7 +48,15 @@ result = gate.execute_once(
 
 Default approval TTL is 15 minutes. `gate.reconcile(approval_id,
 executed=True/False, actor=...)` resolves an `unknown` record after manual
-checking. The `Store` protocol is exported for custom stores.
+checking. If the claiming process crashed and left a record `claimed`,
+`gate.recover_interrupted(approval_id, executed=..., actor=..., reason=...)`
+resolves it with an audit trail once the claim is stale (15 minutes by
+default) — check the downstream system with the idempotency key first, and set
+`stale_after` above your worst-case tool runtime — recovering a claim
+that is still executing can cause a duplicate under a new approval.
+Approvals are bound to `tool_version` too: proposing or executing with a
+different version is refused, so a tool upgrade cannot reuse an old approval.
+The `Store` protocol is exported for custom stores.
 
 ## Honest guarantee
 
